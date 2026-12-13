@@ -40,6 +40,7 @@ from playwright.sync_api import sync_playwright
 # ---------------------------------------------------------------------------
 
 # EPG URL advertised inside the M3U. Point this at YOUR repo's raw path.
+STATUS_EVERY_H = 6        # how often the workflow runs (status page uses it to judge "late")
 EPG_TVG_URL = "https://raw.githubusercontent.com/s-digweed/Tubi/main/tubi_epg.xml"
 
 BASE = "https://tensor-cdn.production-public.tubi.io"
@@ -268,6 +269,28 @@ def build_epg(channels, epg_rows):
     return "\n".join(out) + "\n"
 
 # ---------------------------------------------------------------------------
+# Status page (status.json for PlexTV's status.html, Tubi tab)
+# ---------------------------------------------------------------------------
+
+def write_status(channels, prog_count):
+    try:
+        from status_page import update_status, epg_stats
+    except ImportError:
+        print("status_page.py missing - status page skipped"); return
+    rows = [{"id": str(ch["id"]), "name": ch["title"], "logo": ch.get("logo") or "",
+             "group": ch.get("group") or "", "status": "free", "detail": ""}
+            for ch in channels if ch.get("stream")]
+    iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    health = {"repo": "s-digweed/Tubi", "every_h": STATUS_EVERY_H,
+              "m3u_updated": iso, "epg_updated": iso,
+              "notes": [f"{len(rows):,} channels in the playlist",
+                        f"Guide holds {prog_count:,} programmes"]}
+    health.update(epg_stats("tubi_epg.xml"))
+    update_status("Tubi", {"us": {"name": "United States", "channels": rows}},
+                  "status.json", "status_state.json", health=health)
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -305,6 +328,10 @@ def main():
         f.write(build_epg(channels, epg_rows))
 
     print(f"Done. {len(channels)} channels, {prog_count} programmes written.")
+    try:
+        write_status(channels, prog_count)
+    except Exception as e:                       # the playlist matters more than the status page
+        print(f"status page skipped: {e}")
 
 if __name__ == "__main__":
     main()
