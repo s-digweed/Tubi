@@ -74,7 +74,7 @@ jobs:
           git status
           git config --global user.name "github-actions[bot]"
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
-          git add tubi_playlist.m3u tubi_epg.xml
+          git add tubi_playlist.m3u tubi_epg.xml status.json status_state.json
           echo "Files staged:"
           git status
           git commit -m "Update Tubi playlist and EPG files - $(date -u +'%Y-%m-%d %H:%M UTC')" || echo "No changes to commit"
