@@ -279,11 +279,15 @@ def _minutes(p):
     except Exception:
         return 0
 
-def is_film(p, year, ep, channel_name):
+NO_YEAR_GROUPS = ("news", "sport")   # Tubi categories whose long slots are shows, not films
+
+def is_film(p, year, ep, channel_name, group=""):
     """Tubi has no 'movie' flag, and many series carry a year with episode 0, so a film is:
-    no episode number, a slot of 75+ minutes, a title that isn't the channel's own name
-    (Real Madrid TV, ABC News Live) and a year before this one (live/news blocks are dated now)."""
+    no episode number, a slot of 75+ minutes, not on a News or Sports channel, a title that isn't
+    the channel's own name (Real Madrid TV, ABC News Live) and a year before this one."""
     if not (year > 0 and ep == 0):
+        return False
+    if any(w in (group or "").lower() for w in NO_YEAR_GROUPS):   # Bloomberg, Stadium, Top Rank...
         return False
     if _minutes(p) < FILM_MIN_MINUTES:
         return False
@@ -292,7 +296,7 @@ def is_film(p, year, ep, channel_name):
         return False
     return year < datetime.now(timezone.utc).year
 
-def shape(p, stats, channel_name=""):
+def shape(p, stats, channel_name="", group=""):
     """Title / sub-title / S/E / desc for one Tubi programme, in house style."""
     title = tidy_title(p.get("title"))
     desc = tidy_desc(p.get("description"))
@@ -303,7 +307,7 @@ def shape(p, stats, channel_name=""):
     if sub and (sub.lower() == title.lower() or _EPISODE_N.match(sub)):
         sub = ""
     se = (season, ep) if season > 0 and ep > 0 else None
-    if is_film(p, year, ep, channel_name):          # a film: "Title (Year)", one year only
+    if is_film(p, year, ep, channel_name, group):          # a film: "Title (Year)", one year only
         if not _YEAR_IN_TITLE.search(title):
             title = f"{title} ({year})"
             stats["dated"][title] += 1
@@ -326,6 +330,7 @@ def build_epg(channels, epg_rows):
             + "</channel>"
         )
     names = {str(ch["id"]): ch["title"] for ch in channels}
+    groups = {str(ch["id"]): ch.get("group") or "" for ch in channels}
     # full programme schedule from /oz/epg/programming rows
     for row in epg_rows:
         cid = str(row.get("content_id", ""))
@@ -336,7 +341,7 @@ def build_epg(channels, epg_rows):
             stop = xmltv_time(p.get("end_time", ""))
             if not start or not stop:
                 continue
-            title, sub, se, desc = shape(p, stats, names.get(cid, ""))
+            title, sub, se, desc = shape(p, stats, names.get(cid, ""), groups.get(cid, ""))
             line = (f'<programme start="{start}" stop="{stop}" channel="{cid}">'
                     f"<title>{esc(title)}</title>")
             if sub:
@@ -350,6 +355,8 @@ def build_epg(channels, epg_rows):
             out.append(line)
     out.append("</tv>")
     # safety check for the run log: is "year > 0 and no episode number" really the films?
+    seen_groups = sorted({g for g in groups.values() if g})
+    print("Tubi categories (no film years on News/Sports ones): " + ", ".join(seen_groups))
     dated = stats["dated"]
     print(f"Guide check: {sum(dated.values())} programmes given a year ({len(dated)} titles), "
           f"{stats['numbered']} with S/E, {stats['subs']} with an episode name, "
