@@ -262,7 +262,33 @@ def as_int(v):
     except (TypeError, ValueError):
         return 0
 
-def shape(p, stats):
+FILM_MIN_MINUTES = 75        # films run 98-130 min on Tubi; series slots are mostly 15-60
+
+def _norm(t):
+    return re.sub(r"[^a-z0-9]", "", str(t or "").lower())
+
+def _minutes(p):
+    try:
+        a = datetime.fromisoformat(p["start_time"].replace("Z", "+00:00"))
+        b = datetime.fromisoformat(p["end_time"].replace("Z", "+00:00"))
+        return (b - a).total_seconds() / 60
+    except Exception:
+        return 0
+
+def is_film(p, year, ep, channel_name):
+    """Tubi has no 'movie' flag, and many series carry a year with episode 0, so a film is:
+    no episode number, a slot of 75+ minutes, a title that isn't the channel's own name
+    (Real Madrid TV, ABC News Live) and a year before this one (live/news blocks are dated now)."""
+    if not (year > 0 and ep == 0):
+        return False
+    if _minutes(p) < FILM_MIN_MINUTES:
+        return False
+    t, c = _norm(p.get("title")), _norm(channel_name)
+    if c and t and (c in t or t in c):
+        return False
+    return year < datetime.now(timezone.utc).year
+
+def shape(p, stats, channel_name=""):
     """Title / sub-title / S/E / desc for one Tubi programme, in house style."""
     title = tidy(p.get("title"))
     desc = tidy_desc(p.get("description"))
@@ -273,7 +299,7 @@ def shape(p, stats):
     if sub and (sub.lower() == title.lower() or _EPISODE_N.match(sub)):
         sub = ""
     se = (season, ep) if season > 0 and ep > 0 else None
-    if year > 0 and ep == 0:                        # a film: "Title (Year)", one year only
+    if is_film(p, year, ep, channel_name):          # a film: "Title (Year)", one year only
         if not _YEAR_IN_TITLE.search(title):
             title = f"{title} ({year})"
             stats["dated"][title] += 1
@@ -295,6 +321,7 @@ def build_epg(channels, epg_rows):
             + (f'<icon src="{ch["logo"]}" />' if ch["logo"] else "")
             + "</channel>"
         )
+    names = {str(ch["id"]): ch["title"] for ch in channels}
     # full programme schedule from /oz/epg/programming rows
     for row in epg_rows:
         cid = str(row.get("content_id", ""))
@@ -305,7 +332,7 @@ def build_epg(channels, epg_rows):
             stop = xmltv_time(p.get("end_time", ""))
             if not start or not stop:
                 continue
-            title, sub, se, desc = shape(p, stats)
+            title, sub, se, desc = shape(p, stats, names.get(cid, ""))
             line = (f'<programme start="{start}" stop="{stop}" channel="{cid}">'
                     f"<title>{esc(title)}</title>")
             if sub:
@@ -324,7 +351,7 @@ def build_epg(channels, epg_rows):
           f"{stats['numbered']} with S/E, {stats['subs']} with an episode name, "
           f"{stats['year_and_ep']} with BOTH a year and an episode number (left as episodes)")
     if dated:
-        print("  most-aired titles given a year (a news or talk show here would mean the rule needs a tweak):")
+        print("  most-aired titles given a year (a series, news or talk show here would mean the rule needs a tweak):")
         for t, n in dated.most_common(15):
             print(f"    {n:4}  {t}")
     return "\n".join(out) + "\n"
