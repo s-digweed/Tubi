@@ -252,6 +252,10 @@ def tidy(t):
     """Collapse whitespace and trim."""
     return re.sub(r"\s+", " ", str(t or "")).strip()
 
+def tidy_title(t):
+    """Titles and sub-titles: "--" (any spacing) -> " - ", whitespace tidied."""
+    return tidy(re.sub(r"\s*-{2,3}\s*", " - ", str(t or "")))
+
 def tidy_desc(t):
     """Descriptions: "--" (any spacing) -> " — ", whitespace tidied."""
     return tidy(re.sub(r"\s*-{2,3}\s*", " — ", str(t or "")))
@@ -290,11 +294,11 @@ def is_film(p, year, ep, channel_name):
 
 def shape(p, stats, channel_name=""):
     """Title / sub-title / S/E / desc for one Tubi programme, in house style."""
-    title = tidy(p.get("title"))
+    title = tidy_title(p.get("title"))
     desc = tidy_desc(p.get("description"))
     year = as_int(p.get("year"))
     season, ep = as_int(p.get("season_number")), as_int(p.get("episode_number"))
-    sub = tidy(p.get("episode_title"))
+    sub = tidy_title(p.get("episode_title"))
     sub = _PAREN_PART.sub(lambda m: f": Part {int(m.group(1))}", sub)
     if sub and (sub.lower() == title.lower() or _EPISODE_N.match(sub)):
         sub = ""
