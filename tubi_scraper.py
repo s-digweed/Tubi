@@ -291,6 +291,44 @@ def write_status(channels, prog_count):
 
 
 # ---------------------------------------------------------------------------
+# Field report (test): which fields Tubi sends per programme, with an example
+# ---------------------------------------------------------------------------
+
+def report_fields(epg_rows):
+    """Log every field name Tubi sends for a channel row and for a programme, with one
+    example value each - to see whether a release year / content type comes through.
+    Read-only: the guide is built exactly as before."""
+    def collect(items):
+        seen = {}
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            for k, v in it.items():
+                if k not in seen or seen[k] in (None, "", [], {}):
+                    seen[k] = v
+        return seen
+    rows = collect(epg_rows)
+    progs = collect(p for r in epg_rows for p in (r.get("programs") or []))
+    def show(label, seen):
+        print(f"{label} fields ({len(seen)}):")
+        for k in sorted(seen):
+            v = seen[k]
+            if k == "programs":
+                v = f"[{len(v) if isinstance(v, list) else '?'} items]"
+            print(f"    {k} = {str(v)[:160]}")
+    print("---- Tubi field report ----")
+    show("Channel row", rows)
+    show("Programme", progs)
+    # how many programmes carry a year-like field, if any
+    for k in sorted(progs):
+        if any(w in k.lower() for w in ("year", "date", "type", "genre", "release")):
+            n = sum(1 for r in epg_rows for p in (r.get("programs") or [])
+                    if isinstance(p, dict) and p.get(k) not in (None, "", [], {}))
+            print(f"    -> {k}: filled on {n} of {sum(len(r.get('programs') or []) for r in epg_rows)} programmes")
+    print("---- end of field report ----")
+
+
+# ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
 
@@ -321,6 +359,7 @@ def main():
     channels = data["channels"]
     epg_rows = data.get("epg", [])
     prog_count = sum(len(r.get("programs", [])) for r in epg_rows)
+    report_fields(epg_rows)
 
     with open("tubi_playlist.m3u", "w", encoding="utf-8") as f:
         f.write(build_m3u(channels))
