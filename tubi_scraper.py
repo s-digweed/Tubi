@@ -29,8 +29,10 @@ Outputs (same names as before, so the workflow's commit step is unchanged):
   tubi_epg.xml
 """
 
+import re
 import sys
 import requests
+from collections import Counter
 from datetime import datetime, timezone
 
 from playwright.sync_api import sync_playwright
@@ -238,7 +240,53 @@ def build_m3u(channels):
         lines.append(ch["stream"])
     return "\n".join(lines) + "\n"
 
+# ---------------------------------------------------------------------------
+# House text rules
+# ---------------------------------------------------------------------------
+
+_YEAR_IN_TITLE = re.compile(r"[\(\[]\s*(?:19|20)\d\d\s*[\)\]]|\b(?:19|20)\d\d\s*$")
+_PAREN_PART = re.compile(r"\s*\((?:part\s*)?(\d{1,2})(?:\s*of\s*\d{1,2})?\)\s*$", re.I)
+_EPISODE_N = re.compile(r"^(?:episode|ep\.?)\s*#?\d+$", re.I)
+
+def tidy(t):
+    """Collapse whitespace and trim."""
+    return re.sub(r"\s+", " ", str(t or "")).strip()
+
+def tidy_desc(t):
+    """Descriptions: "--" (any spacing) -> " — ", whitespace tidied."""
+    return tidy(re.sub(r"\s*-{2,3}\s*", " — ", str(t or "")))
+
+def as_int(v):
+    try:
+        return int(v or 0)
+    except (TypeError, ValueError):
+        return 0
+
+def shape(p, stats):
+    """Title / sub-title / S/E / desc for one Tubi programme, in house style."""
+    title = tidy(p.get("title"))
+    desc = tidy_desc(p.get("description"))
+    year = as_int(p.get("year"))
+    season, ep = as_int(p.get("season_number")), as_int(p.get("episode_number"))
+    sub = tidy(p.get("episode_title"))
+    sub = _PAREN_PART.sub(lambda m: f": Part {int(m.group(1))}", sub)
+    if sub and (sub.lower() == title.lower() or _EPISODE_N.match(sub)):
+        sub = ""
+    se = (season, ep) if season > 0 and ep > 0 else None
+    if year > 0 and ep == 0:                        # a film: "Title (Year)", one year only
+        if not _YEAR_IN_TITLE.search(title):
+            title = f"{title} ({year})"
+            stats["dated"][title] += 1
+    if year > 0 and ep > 0:
+        stats["year_and_ep"] += 1
+    if se:
+        stats["numbered"] += 1
+    if sub:
+        stats["subs"] += 1
+    return title, sub, se, desc
+
 def build_epg(channels, epg_rows):
+    stats = {"dated": Counter(), "year_and_ep": 0, "numbered": 0, "subs": 0}
     out = ['<?xml version="1.0" encoding="UTF-8"?>', "<tv>"]
     # channel entries from the scraped channel list
     for ch in channels:
@@ -257,15 +305,28 @@ def build_epg(channels, epg_rows):
             stop = xmltv_time(p.get("end_time", ""))
             if not start or not stop:
                 continue
-            title = p.get("title") or ""
-            desc = p.get("description") or ""
+            title, sub, se, desc = shape(p, stats)
             line = (f'<programme start="{start}" stop="{stop}" channel="{cid}">'
                     f"<title>{esc(title)}</title>")
+            if sub:
+                line += f"<sub-title>{esc(sub)}</sub-title>"
             if desc:
                 line += f"<desc>{esc(desc)}</desc>"
+            if se:
+                line += (f'<episode-num system="xmltv_ns">{se[0] - 1}.{se[1] - 1}.</episode-num>'
+                         f'<episode-num system="onscreen">S{se[0]:02d} E{se[1]:02d}</episode-num>')
             line += "</programme>"
             out.append(line)
     out.append("</tv>")
+    # safety check for the run log: is "year > 0 and no episode number" really the films?
+    dated = stats["dated"]
+    print(f"Guide check: {sum(dated.values())} programmes given a year ({len(dated)} titles), "
+          f"{stats['numbered']} with S/E, {stats['subs']} with an episode name, "
+          f"{stats['year_and_ep']} with BOTH a year and an episode number (left as episodes)")
+    if dated:
+        print("  most-aired titles given a year (a news or talk show here would mean the rule needs a tweak):")
+        for t, n in dated.most_common(15):
+            print(f"    {n:4}  {t}")
     return "\n".join(out) + "\n"
 
 # ---------------------------------------------------------------------------
@@ -288,44 +349,6 @@ def write_status(channels, prog_count):
     health.update(epg_stats("tubi_epg.xml"))
     update_status("Tubi", {"us": {"name": "United States", "channels": rows}},
                   "status.json", "status_state.json", health=health)
-
-
-# ---------------------------------------------------------------------------
-# Field report (test): which fields Tubi sends per programme, with an example
-# ---------------------------------------------------------------------------
-
-def report_fields(epg_rows):
-    """Log every field name Tubi sends for a channel row and for a programme, with one
-    example value each - to see whether a release year / content type comes through.
-    Read-only: the guide is built exactly as before."""
-    def collect(items):
-        seen = {}
-        for it in items:
-            if not isinstance(it, dict):
-                continue
-            for k, v in it.items():
-                if k not in seen or seen[k] in (None, "", [], {}):
-                    seen[k] = v
-        return seen
-    rows = collect(epg_rows)
-    progs = collect(p for r in epg_rows for p in (r.get("programs") or []))
-    def show(label, seen):
-        print(f"{label} fields ({len(seen)}):")
-        for k in sorted(seen):
-            v = seen[k]
-            if k == "programs":
-                v = f"[{len(v) if isinstance(v, list) else '?'} items]"
-            print(f"    {k} = {str(v)[:160]}")
-    print("---- Tubi field report ----")
-    show("Channel row", rows)
-    show("Programme", progs)
-    # how many programmes carry a year-like field, if any
-    for k in sorted(progs):
-        if any(w in k.lower() for w in ("year", "date", "type", "genre", "release")):
-            n = sum(1 for r in epg_rows for p in (r.get("programs") or [])
-                    if isinstance(p, dict) and p.get(k) not in (None, "", [], {}))
-            print(f"    -> {k}: filled on {n} of {sum(len(r.get('programs') or []) for r in epg_rows)} programmes")
-    print("---- end of field report ----")
 
 
 # ---------------------------------------------------------------------------
@@ -359,7 +382,6 @@ def main():
     channels = data["channels"]
     epg_rows = data.get("epg", [])
     prog_count = sum(len(r.get("programs", [])) for r in epg_rows)
-    report_fields(epg_rows)
 
     with open("tubi_playlist.m3u", "w", encoding="utf-8") as f:
         f.write(build_m3u(channels))
