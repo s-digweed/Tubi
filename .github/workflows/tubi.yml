@@ -1,0 +1,85 @@
+name: Run Tubi Scraper
+permissions:
+  contents: write
+
+on:
+  schedule:
+    - cron: '17 0 * * *'  # daily, off the top of the hour
+  workflow_dispatch:      # Allows manual triggering
+
+concurrency:
+  group: tubi-scraper
+  cancel-in-progress: false
+
+jobs:
+  scrape-tubi:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      PYTHONUNBUFFERED: "1"
+      TMDB_API_KEY: ${{ secrets.TMDB_API_KEY }}   # film-year check (tubi_years.json cache)
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.13'
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests playwright
+
+      - name: Install Chromium for Playwright
+        run: python -m playwright install --with-deps chromium
+
+      - name: Connect Proton WireGuard (US)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y wireguard-tools
+          # Build an IPv4-only full-tunnel config from the secret:
+          #  - drop the DNS line (we set resolv.conf ourselves below)
+          #  - keep only the IPv4 Address CIDR (strip any trailing IPv6)
+          #  - force AllowedIPs to 0.0.0.0/0 (no ::/0 -> runner has no IPv6)
+          printf '%s\n' "${{ secrets.PROTON_WG }}" \
+            | sed -E '/^[[:space:]]*DNS[[:space:]]*=/d' \
+            | sed -E 's#^([[:space:]]*Address[[:space:]]*=[[:space:]]*)([0-9.]+/[0-9]+).*#\1\2#' \
+            | sed -E 's#^([[:space:]]*AllowedIPs[[:space:]]*=).*#\1 0.0.0.0/0#' \
+            | sudo tee /etc/wireguard/wg0.conf >/dev/null
+          sudo wg-quick up wg0
+          # With AllowedIPs 0.0.0.0/0 the runner's default (Azure) DNS becomes
+          # unreachable through the tunnel -> repoint resolv.conf or everything
+          # fails silently.
+          echo "nameserver 1.1.1.1" | sudo tee /etc/resolv.conf >/dev/null
+          echo "Tunnel up. Exit IP country: $(curl -s --max-time 15 https://ipinfo.io/country)"
+
+      - name: Remove old files
+        run: |
+          rm -f tubi_playlist.m3u tubi_epg.xml
+          echo "Removed old files (if they existed)"
+
+      - name: Run tubi_scraper.py
+        run: python -u tubi_scraper.py
+
+      - name: Disconnect WireGuard
+        if: always()
+        run: sudo wg-quick down wg0 || true
+
+      - name: Debug files and commit
+        run: |
+          echo "Current directory: $(/bin/pwd)"
+          ls -l
+          git status
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+          git add tubi_playlist.m3u tubi_epg.xml status.json status_state.json
+          [ -f tubi_years.json ] && git add tubi_years.json
+          echo "Files staged:"
+          git status
+          git commit -m "Update Tubi playlist and EPG files - $(date -u +'%Y-%m-%d %H:%M UTC')" || echo "No changes to commit"
+          git push
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
