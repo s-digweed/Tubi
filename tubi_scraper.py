@@ -296,6 +296,7 @@ TMDB_KEY = os.environ.get("TMDB_API_KEY", "").strip()
 TMDB_PAUSE = 0.12            # seconds between TMDB calls (it refuses bursts)
 TMDB_NEW_PER_RUN = 600       # most new titles looked up in one run
 MISS_RECHECK_DAYS = 30       # an unverified title is asked again after this
+CACHE_VERSION = 2            # entries saved before the Dec 19 2026 rule change are checked again once
 
 def _tnorm(t):
     t = unicodedata.normalize("NFKD", t or "")
@@ -351,32 +352,38 @@ class YearCheck:
         ck = f"{_tnorm(title)}|{tubi_year}"
         rec = self.cache.get(ck)
         now = int(time.time())
-        if rec and (rec[0] or now - rec[1] < MISS_RECHECK_DAYS * 86400):
+        if rec and len(rec) > 2 and rec[2] >= CACHE_VERSION and (rec[0] or now - rec[1] < MISS_RECHECK_DAYS * 86400):
             y = rec[0] or tubi_year
         else:
             y = self._decide(title, tubi_year)
             if y is None:                               # TMDB unreachable / budget spent: as is
                 return tubi_year
-            self.cache[ck] = [y if y else 0, now]
+            self.cache[ck] = [y if y else 0, now, CACHE_VERSION]
             y = y or tubi_year
         (self.kept if y == tubi_year else self.fixed)[(title, tubi_year, y)] += 1
         return y
 
     def _decide(self, title, ty):
-        """-> verified year, 0 (no source could check it, keep Tubi's), None (ask next run)."""
+        """-> verified year, 0 (no source could check it, keep Tubi's), None (ask next run).
+        Tubi's year stays whenever Rockyou's list or TMDB has the film from that year (within one);
+        it changes only when TMDB has no such film: to the year Rockyou and TMDB share, else to
+        TMDB's single film. Rockyou's list alone never overrides (its 'Puppet Master' is 2018)."""
         ry = self._rockyou_years().get(_tnorm(title))
-        if ry:
-            return ty if abs(ry - ty) <= 1 else ry
+        if ry and abs(ry - ty) <= 1:
+            return ty
         if self.asked >= TMDB_NEW_PER_RUN:
             return None
         self.asked += 1
         years = self._tmdb_years(title)
         if years is None:
             return None
-        if not years or any(abs(y - ty) <= 1 for y in years):
-            if not years:
-                self.unverified[title] += 1
-            return ty if years else 0
+        if not years:
+            self.unverified[title] += 1
+            return 0
+        if any(abs(y - ty) <= 1 for y in years):
+            return ty
+        if ry and any(abs(y - ry) <= 1 for y in years):
+            return ry
         return years[0] if len(years) == 1 else 0       # one clear film with another year -> that
 
     def save(self):
@@ -410,8 +417,11 @@ def shape(p, stats, channel_name="", group=""):
     season, ep = as_int(p.get("season_number")), as_int(p.get("episode_number"))
     sub = tidy_title(p.get("episode_title"))
     sub = _PAREN_PART.sub(lambda m: f": Part {int(m.group(1))}", sub)
-    if sub and title:                                      # "Show | Episode" -> "Episode"
-        sub = re.sub(r"^" + re.escape(title) + r"\s*\|\s*", "", sub, flags=re.I)
+    if sub and title:                                      # the show's name inside the episode name
+        show = r"(?:the\s+)?" + re.escape(re.sub(r"(?i)^the\s+", "", title))
+        sub = re.sub(r"^" + show + r"\s*[|:\-\u2013]\s*", "", sub, flags=re.I)   # "Show | Ep", "The Show - Ep"
+        sub = re.sub(r"\s*\|\s*" + show + r"$", "", sub, flags=re.I)              # "Ep | Show"
+        sub = sub.strip(' "')
     if sub and (sub.lower() == title.lower() or _EPISODE_N.match(sub)):
         sub = ""
     se = (season, ep) if season > 0 and ep > 0 else None
