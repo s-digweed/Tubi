@@ -29,8 +29,13 @@ Outputs (same names as before, so the workflow's commit step is unchanged):
   tubi_epg.xml
 """
 
+import gzip
+import json
+import os
 import re
 import sys
+import time
+import unicodedata
 import requests
 from collections import Counter
 from datetime import datetime, timezone
@@ -253,8 +258,9 @@ def tidy(t):
     return re.sub(r"\s+", " ", str(t or "")).strip()
 
 def tidy_title(t):
-    """Titles and sub-titles: "--" (any spacing) -> " - ", whitespace tidied."""
-    return tidy(re.sub(r"\s*-{2,3}\s*", " - ", str(t or "")))
+    """Titles and sub-titles: "--" and em dashes (any spacing) -> " - ", whitespace tidied."""
+    t = re.sub(r"\s*-{2,3}\s*", " - ", str(t or ""))
+    return tidy(re.sub(r"\s*\u2014\s*", " - ", t))
 
 def tidy_desc(t):
     """Descriptions: "--" (any spacing) -> " — ", whitespace tidied."""
@@ -278,6 +284,106 @@ def _minutes(p):
         return (b - a).total_seconds() / 60
     except Exception:
         return 0
+
+# ---------------------------------------------------------------------------
+# Film-year check: Tubi's year field is sometimes a re-release year ("Sergeant York (1999)",
+# the film is 1941). Each film's year is checked against Rockyou's year list, then TMDB:
+# kept when a source agrees (within a year), replaced only when a source clearly says otherwise.
+# ---------------------------------------------------------------------------
+YEARS_FILE = "tubi_years.json"
+ROCKYOU_YEARS = "https://raw.githubusercontent.com/s-digweed/Rockyou/main/roku_meta.json.gz"
+TMDB_KEY = os.environ.get("TMDB_API_KEY", "").strip()
+TMDB_PAUSE = 0.12            # seconds between TMDB calls (it refuses bursts)
+TMDB_NEW_PER_RUN = 600       # most new titles looked up in one run
+MISS_RECHECK_DAYS = 30       # an unverified title is asked again after this
+
+def _tnorm(t):
+    t = unicodedata.normalize("NFKD", t or "")
+    t = "".join(c for c in t if not unicodedata.combining(c)).lower().replace("&", "and")
+    return re.sub(r"[^a-z0-9]", "", t)
+
+class YearCheck:
+    def __init__(self):
+        try:
+            with open(YEARS_FILE, encoding="utf-8") as f:
+                self.cache = json.load(f)
+        except (OSError, ValueError):
+            self.cache = {}
+        self.rockyou = None
+        self.http = requests.Session()
+        self.asked = 0
+        self.kept, self.fixed, self.unverified = Counter(), Counter(), Counter()
+
+    def _rockyou_years(self):
+        if self.rockyou is None:
+            self.rockyou = {}
+            try:
+                r = self.http.get(ROCKYOU_YEARS, timeout=30)
+                if r.status_code == 200:
+                    data = json.loads(gzip.decompress(r.content))
+                    self.rockyou = {k: int(v[0]) for k, v in (data.get("movie_year") or {}).items()
+                                    if isinstance(v, list) and v and str(v[0]).isdigit() and int(v[0]) > 0}
+            except Exception as e:
+                print(f"  Rockyou year list unavailable ({type(e).__name__}); TMDB only")
+        return self.rockyou
+
+    def _tmdb_years(self, title):
+        """Release years of TMDB films whose title matches exactly; None if TMDB can't be reached."""
+        if not TMDB_KEY:
+            return None
+        key = _tnorm(title)
+        for attempt in range(3):
+            time.sleep(TMDB_PAUSE)
+            try:
+                r = self.http.get("https://api.themoviedb.org/3/search/movie", timeout=20,
+                                  params={"api_key": TMDB_KEY, "query": title})
+            except requests.RequestException:
+                continue
+            if r.status_code == 200:
+                return sorted({int(x["release_date"][:4]) for x in r.json().get("results") or []
+                               if key in (_tnorm(x.get("title")), _tnorm(x.get("original_title")))
+                               and (x.get("release_date") or "")[:4].isdigit()})
+            time.sleep(2 ** attempt)
+        return None
+
+    def year(self, title, tubi_year):
+        """The year to show for this film."""
+        ck = f"{_tnorm(title)}|{tubi_year}"
+        rec = self.cache.get(ck)
+        now = int(time.time())
+        if rec and (rec[0] or now - rec[1] < MISS_RECHECK_DAYS * 86400):
+            y = rec[0] or tubi_year
+        else:
+            y = self._decide(title, tubi_year)
+            if y is None:                               # TMDB unreachable / budget spent: as is
+                return tubi_year
+            self.cache[ck] = [y if y else 0, now]
+            y = y or tubi_year
+        (self.kept if y == tubi_year else self.fixed)[(title, tubi_year, y)] += 1
+        return y
+
+    def _decide(self, title, ty):
+        """-> verified year, 0 (no source could check it, keep Tubi's), None (ask next run)."""
+        ry = self._rockyou_years().get(_tnorm(title))
+        if ry:
+            return ty if abs(ry - ty) <= 1 else ry
+        if self.asked >= TMDB_NEW_PER_RUN:
+            return None
+        self.asked += 1
+        years = self._tmdb_years(title)
+        if years is None:
+            return None
+        if not years or any(abs(y - ty) <= 1 for y in years):
+            if not years:
+                self.unverified[title] += 1
+            return ty if years else 0
+        return years[0] if len(years) == 1 else 0       # one clear film with another year -> that
+
+    def save(self):
+        with open(YEARS_FILE, "w", encoding="utf-8") as f:
+            json.dump(self.cache, f, ensure_ascii=False, separators=(",", ":"), sort_keys=True)
+
+YEARS = YearCheck()
 
 NO_YEAR_GROUPS = ("news", "sport")   # Tubi categories whose long slots are shows, not films
 
@@ -304,12 +410,14 @@ def shape(p, stats, channel_name="", group=""):
     season, ep = as_int(p.get("season_number")), as_int(p.get("episode_number"))
     sub = tidy_title(p.get("episode_title"))
     sub = _PAREN_PART.sub(lambda m: f": Part {int(m.group(1))}", sub)
+    if sub and title:                                      # "Show | Episode" -> "Episode"
+        sub = re.sub(r"^" + re.escape(title) + r"\s*\|\s*", "", sub, flags=re.I)
     if sub and (sub.lower() == title.lower() or _EPISODE_N.match(sub)):
         sub = ""
     se = (season, ep) if season > 0 and ep > 0 else None
     if is_film(p, year, ep, channel_name, group):          # a film: "Title (Year)", one year only
         if not _YEAR_IN_TITLE.search(title):
-            title = f"{title} ({year})"
+            title = f"{title} ({YEARS.year(title, year)})"
             stats["dated"][title] += 1
     if year > 0 and ep > 0:
         stats["year_and_ep"] += 1
@@ -365,6 +473,12 @@ def build_epg(channels, epg_rows):
         print("  most-aired titles given a year (a series, news or talk show here would mean the rule needs a tweak):")
         for t, n in dated.most_common(15):
             print(f"    {n:4}  {t}")
+    fixed = sorted({k for k in YEARS.fixed})
+    print(f"Year check: {len({k[0] for k in YEARS.kept})} films kept Tubi's year, {len(fixed)} corrected, "
+          f"{len(YEARS.unverified)} not on TMDB (Tubi's year kept), {YEARS.asked} TMDB lookups this run"
+          + ("" if TMDB_KEY else " | TMDB_API_KEY not set: Rockyou list only"))
+    for t, ty, y in fixed[:20]:
+        print(f"    {t}: {ty} -> {y}")
     return "\n".join(out) + "\n"
 
 # ---------------------------------------------------------------------------
@@ -425,6 +539,7 @@ def main():
         f.write(build_m3u(channels))
     with open("tubi_epg.xml", "w", encoding="utf-8") as f:
         f.write(build_epg(channels, epg_rows))
+    YEARS.save()
 
     print(f"Done. {len(channels)} channels, {prog_count} programmes written.")
     try:
